@@ -155,3 +155,10 @@ relayer parse-query --query-string "SpotPrice(eth,usd)"
 - `price-service` is not part of the active operational workflow.
 - Use `telliot-feeds` via config (`PRICE_SOURCE=telliot-feeds`) for threshold relaying.
 - See `configs/README.md` for additional config examples.
+
+## Insufficient funds cooldown
+
+Threshold relayers pause relay work for one hour after an insufficient-funds
+error from an oracle or validator-set update. Set `INSUFFICIENT_FUNDS_COOLDOWN`
+(seconds, default `3600`; `0` disables) to adjust the pause. After funding the
+signer, work resumes when the pause expires; restarting the relayer clears it.

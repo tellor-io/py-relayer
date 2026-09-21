@@ -10,7 +10,7 @@ from src.relayer import (
 )
 from src.backoff import poll_with_backoff
 from src.cycle_list import CycleListCache
-from src.evm_client import EVMClient
+from src.evm_client import EVMClient, is_insufficient_funds_error
 from src.layer_client import (
     get_layer_chain_status, 
     get_layer_chain_id, 
@@ -57,10 +57,20 @@ class ThresholdRelayer:
         self._loop_count = 0
         self._last_status_log_ts = 0
         self._last_chain_issue_log_ts = 0
+        self._funds_retry_at = 0.0
+        self._funds_cooldown_s = max(0, int(os.getenv("INSUFFICIENT_FUNDS_COOLDOWN", "3600")))
         # Keep INFO logs high-signal by default; allow tuning via env vars if desired.
         self._status_log_every_s = int(os.getenv("STATUS_LOG_EVERY", "300"))  # periodic status snapshot
         self._chain_issue_log_every_s = int(os.getenv("CHAIN_ISSUE_LOG_EVERY", "120"))  # rate-limit repeated chain warnings
         logger.info(f"Initialized {self.mode} threshold relayer")
+
+    def _record_relay_failure(self, error):
+        if is_insufficient_funds_error(error):
+            self._funds_retry_at = time.monotonic() + self._funds_cooldown_s
+            logger.warning("Insufficient funds; pausing relay work for %s seconds", self._funds_cooldown_s)
+
+    def _funds_cooldown_remaining(self):
+        return max(0.0, self._funds_retry_at - time.monotonic())
 
     def _maybe_log_status(
         self,
@@ -235,6 +245,12 @@ class ThresholdRelayer:
         # main loop
         while True:
             try:
+                cooldown = self._funds_cooldown_remaining()
+                if cooldown:
+                    sleep(cooldown)
+                    continue
+                should_tip = False
+                tip_reason = ""
                 self._loop_count += 1
                 # capture time + latest agg once per loop
                 current_ts = int(time.time())
@@ -286,6 +302,7 @@ class ThresholdRelayer:
                 e = handle_validator_set_update(evm)
                 if e:
                     logger.error(f"Error handling validator set update: {e}")
+                    self._record_relay_failure(e)
                     sleep(self.check_interval)
                     continue
 
@@ -864,6 +881,7 @@ class ThresholdRelayer:
             tx_hash, error = evm.update_oracle_data(oracle_data, contract_type, user_data)
             if error:
                 logger.error(f"Error updating oracle data: {error}")
+                self._record_relay_failure(error)
                 return
             
             logger.info(f"Oracle data relay successful - tx: {tx_hash.hex()}")

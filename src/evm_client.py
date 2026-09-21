@@ -4,6 +4,7 @@ import os
 from dotenv import load_dotenv
 import time
 import random
+import re
 from typing import Callable, Optional, Tuple
 from src.contract_adapters import get_contract_adapter
 from src.evm_account import resolve_evm_account
@@ -41,7 +42,17 @@ def is_rate_limit_error(error) -> bool:
     Detect if an error is due to provider rate limiting.
     """
     error_str = str(error).lower()
-    return "429" in error_str or "too many requests" in error_str or "rate limit" in error_str
+    response = getattr(error, "response", None)
+    return (
+        getattr(response, "status_code", None) == 429
+        or bool(re.search(r"\b429 (?:client error|too many requests)\b|\bhttp(?: error)?[: ]+429\b", error_str))
+        or "too many requests" in error_str
+        or "rate limit" in error_str
+    )
+
+
+def is_insufficient_funds_error(error) -> bool:
+    return "insufficient funds" in str(error).lower()
 
 def send_transaction_with_retry(
     web3_instance,
@@ -116,6 +127,13 @@ def send_transaction_with_retry(
                 logger.warning(f"Rate limit or provider error detected, refreshing RPC and retrying: {e}")
                 try:
                     web3_instance, web3_acct = refresh_web3_callback()
+                    # The old function remains bound to its original provider.
+                    contract = web3_instance.eth.contract(
+                        address=contract_function.address, abi=[contract_function.abi]
+                    )
+                    contract_function = getattr(contract.functions, contract_function.fn_name)(
+                        *contract_function.args, **contract_function.kwargs
+                    )
                 except Exception as refresh_err:
                     logger.error(f"Failed to refresh web3 provider after rate limit: {refresh_err}")
                     return None, Exception(f"Transaction failed with non-retryable error: {e}")
@@ -204,7 +222,16 @@ class EVMClient:
     def _refresh_web3_if_needed(self, prefer_next: bool = False):
         if self._evm_resolver and self._evm_network:
             try:
-                self.web3_instance = self._evm_resolver.get_web3(self._evm_network, prefer_next=prefer_next)
+                web3 = self._evm_resolver.get_web3(self._evm_network, prefer_next=prefer_next)
+                if web3 is not self.web3_instance:
+                    contracts = {
+                        name: web3.eth.contract(address=contract.address, abi=contract.abi)
+                        for name in ("data_bridge_contract", "layer_user_contract", "token_bridge_contract")
+                        if (contract := getattr(self, name)) is not None
+                    }
+                    self.web3_instance = web3
+                    for name, contract in contracts.items():
+                        setattr(self, name, contract)
                 if self.web3_acct:
                     self.web3_instance.eth.default_account = self.web3_acct.address
             except Exception:
@@ -246,6 +273,13 @@ class EVMClient:
                 logger.warning(f"Web3 health check failed (attempt {attempt + 1}): {e}")
                 self._refresh_web3_if_needed(prefer_next=True)
         raise Exception("Unable to establish healthy EVM RPC connection")
+
+    def call_contract(self, contract_name, function_name, *args):
+        self._refresh_web3_if_needed()
+        return self._call_with_provider_failover(
+            lambda w3: getattr(getattr(self, contract_name).functions, function_name)(*args).call(),
+            f"calling {function_name}",
+        )
 
     def setup_data_bridge_contract(self):
         self._refresh_web3_if_needed()
@@ -307,16 +341,14 @@ class EVMClient:
     def get_data_bridge_validator_timestamp(self):
         if not self.data_bridge_contract:
             raise Exception("Data bridge contract not initialized")
-        self._refresh_web3_if_needed()
-        return self.data_bridge_contract.functions.validatorTimestamp().call()
+        return self.call_contract("data_bridge_contract", "validatorTimestamp")
 
     def get_current_price_data_timestamp(self):
         logger.info("Getting current price data...")
-        self._refresh_web3_if_needed()
-        value_count = self.layer_user_contract.functions.getValueCount().call()
+        value_count = self.call_contract("layer_user_contract", "getValueCount")
         if value_count == 0:
             return 0
-        price_data = self.layer_user_contract.functions.getCurrentPriceData().call()
+        price_data = self.call_contract("layer_user_contract", "getCurrentPriceData")
         timestamp = price_data[1] # timestamp
         return timestamp
 
@@ -360,8 +392,7 @@ class EVMClient:
  
     def read_deployer_address(self):
         logger.info("Reading deployer address...")
-        self._refresh_web3_if_needed()
-        deployer_address = self.data_bridge_contract.functions.deployer().call()
+        deployer_address = self.call_contract("data_bridge_contract", "deployer")
         logger.info(f"Deployer address: {deployer_address}")
         return deployer_address
 
@@ -611,8 +642,7 @@ class EVMClient:
     def get_withdraw_claimed_status(self, withdraw_id: int) -> bool:
         if not self.token_bridge_contract:
             raise Exception("Token bridge contract not initialized")
-        self._refresh_web3_if_needed()
-        return self.token_bridge_contract.functions.withdrawClaimed(withdraw_id).call()
+        return self.call_contract("token_bridge_contract", "withdrawClaimed", withdraw_id)
 
     def get_last_relayed_data(self, contract_type="TellorDataBank") -> tuple[dict, Exception]:
         """
@@ -635,5 +665,8 @@ class EVMClient:
         
         self._refresh_web3_if_needed()
         query_id = os.getenv("QUERY_ID")
-        raw_data = adapter.get_last_relayed_data(self.layer_user_contract, query_id).call()
+        raw_data = self._call_with_provider_failover(
+            lambda w3: adapter.get_last_relayed_data(self.layer_user_contract, query_id).call(),
+            "reading last relayed data",
+        )
         return adapter.decode_last_relayed_data(raw_data), None

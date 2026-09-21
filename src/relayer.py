@@ -349,8 +349,8 @@ def _get_bridge_source_valset(evm: EVMClient, validator_timestamp: int) -> tuple
     if e:
         return None, e
 
-    bridge_power_threshold = int(evm.data_bridge_contract.functions.powerThreshold().call())
-    bridge_checkpoint = evm.data_bridge_contract.functions.lastValidatorSetCheckpoint().call()
+    bridge_power_threshold = int(evm.call_contract("data_bridge_contract", "powerThreshold"))
+    bridge_checkpoint = evm.call_contract("data_bridge_contract", "lastValidatorSetCheckpoint")
     layer_power_threshold = int(source_checkpoint_params["power_threshold"])
     layer_checkpoint = Web3.to_bytes(hexstr=source_checkpoint_params["checkpoint"])
     if bridge_power_threshold != layer_power_threshold:

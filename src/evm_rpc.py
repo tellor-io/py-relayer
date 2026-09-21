@@ -37,6 +37,8 @@ class _NetworkState:
         self.current_provider_index = 0
         self.last_switch_time = 0.0
         self.consecutive_errors = 0
+        self.web3 = None
+        self.last_health_check = 0.0
         self.lock = threading.Lock()
 
 
@@ -89,6 +91,13 @@ class EvmRpcResolver:
             now = time.time()
             try_from_top = (now - ns.last_switch_time) >= ns.reset_interval_secs
 
+            # Reuse a healthy connection across the reads in a relay cycle.
+            # Explicit failover and the preferred-provider reset bypass this cache.
+            if (ns.web3 is not None and not prefer_next and not try_from_top
+                    and now - ns.last_health_check < 60):
+                return ns.web3
+            ns.web3 = None
+
             if prefer_next and len(ns.urls) > 1:
                 next_indices = [
                     (ns.current_provider_index + offset) % len(ns.urls)
@@ -111,6 +120,8 @@ class EvmRpcResolver:
                         ns.last_switch_time = now
                     ns.current_provider_index = idx
                     ns.consecutive_errors = 0
+                    ns.web3 = w3
+                    ns.last_health_check = now
                     if selected_new_provider or try_from_top or prefer_next:
                         logger.info(f"EVM RPC selected network={network} url={_redact_rpc_url(url)}")
                     return w3
@@ -134,5 +145,4 @@ class EvmRpcResolver:
             # (often 429/rate-limit). Try the next configured RPC first.
             w3 = self.get_web3(network, prefer_next=True)
             return fn(w3)
-
 
